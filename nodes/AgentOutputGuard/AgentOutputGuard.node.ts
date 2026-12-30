@@ -7,18 +7,13 @@ import type {
 import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import { checkAgentOutput } from './check';
-
-function parameterString(value: unknown, fallback: string): string {
-	return typeof value === 'string' ? value : fallback;
-}
-
-function parameterNumber(value: unknown, fallback: number): number {
-	return typeof value === 'number' ? value : fallback;
-}
-
-function parameterBoolean(value: unknown, fallback: boolean): boolean {
-	return typeof value === 'boolean' ? value : fallback;
-}
+import {
+	coerceBlockedPhrases,
+	coerceMaxCharacters,
+	coerceOnFailure,
+	coerceRequireJson,
+	coerceText,
+} from './input';
 
 export class AgentOutputGuard implements INodeType {
 	description: INodeTypeDescription = {
@@ -63,7 +58,7 @@ export class AgentOutputGuard implements INodeType {
 				name: 'requireJson',
 				type: 'boolean',
 				default: false,
-				description: 'Whether the text must be valid JSON',
+				description: 'Whether the text must be a JSON object',
 			},
 			{
 				displayName: 'Blocked Phrases',
@@ -100,52 +95,68 @@ export class AgentOutputGuard implements INodeType {
 		const output: INodeExecutionData[] = [];
 
 		for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
-			let text = '';
-			let maxCharacters = 0;
-			let requireJson = false;
-			let blockedPhrases = '';
-			let onFailure = 'error';
+			const item = items[itemIndex];
+			const pairedItem = item.pairedItem ?? { item: itemIndex };
+
 			try {
-				text = parameterString(this.getNodeParameter('text', itemIndex, ''), '');
-				maxCharacters = parameterNumber(this.getNodeParameter('maxCharacters', itemIndex, 0), 0);
-				requireJson = parameterBoolean(
+				const text = coerceText(this.getNodeParameter('text', itemIndex, ''));
+				const maxCharacters = coerceMaxCharacters(
+					this.getNodeParameter('maxCharacters', itemIndex, 0),
+				);
+				const requireJson = coerceRequireJson(
 					this.getNodeParameter('requireJson', itemIndex, false),
-					false,
 				);
-				blockedPhrases = parameterString(
+				const blockedPhrases = coerceBlockedPhrases(
 					this.getNodeParameter('blockedPhrases', itemIndex, ''),
-					'',
 				);
-				onFailure = parameterString(
-					this.getNodeParameter('onFailure', itemIndex, 'error'),
-					'error',
-				);
+				const onFailure = coerceOnFailure(this.getNodeParameter('onFailure', itemIndex, 'error'));
+
+				const result = checkAgentOutput({ text, maxCharacters, requireJson, blockedPhrases });
+				const json = {
+					...item.json,
+					ok: result.ok,
+					text: result.text,
+					characterCount: result.characterCount,
+					reasons: result.reasons,
+				};
+
+				if (!result.ok && onFailure === 'error') {
+					const message = `Agent output was rejected. ${result.reasons.join(' ')}`;
+					if (this.continueOnFail()) {
+						output.push({
+							json: { ...json, error: message },
+							binary: item.binary,
+							pairedItem,
+						});
+						continue;
+					}
+					throw new NodeOperationError(this.getNode(), message, { itemIndex });
+				}
+
+				output.push({
+					json,
+					binary: item.binary,
+					pairedItem,
+				});
 			} catch (error) {
+				const message = error instanceof Error ? error.message : 'Agent output check failed.';
 				if (this.continueOnFail()) {
-					const message = error instanceof Error ? error.message : 'Agent output check failed.';
 					output.push({
-						json: { ok: false, text: '', characterCount: 0, reasons: [message] },
-						pairedItem: { item: itemIndex },
+						json: {
+							...item.json,
+							ok: false,
+							text: '',
+							characterCount: 0,
+							reasons: [message],
+							error: message,
+						},
+						binary: item.binary,
+						pairedItem,
 					});
 					continue;
 				}
-				const cause = error instanceof Error ? error : new Error('Agent output check failed.');
-				throw new NodeOperationError(this.getNode(), cause, { itemIndex });
+				throw new NodeOperationError(this.getNode(), message, { itemIndex });
 			}
-
-			const result = checkAgentOutput({ text, maxCharacters, requireJson, blockedPhrases });
-			if (!result.ok && onFailure === 'error') {
-				throw new NodeOperationError(
-					this.getNode(),
-					`Agent output was rejected. ${result.reasons.join(' ')}`,
-					{ itemIndex },
-				);
-			}
-
-			output.push({
-				json: { ...result },
-				pairedItem: { item: itemIndex },
-			});
 		}
 
 		return [output];
